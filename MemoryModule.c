@@ -359,6 +359,69 @@ FinalizeSections(PMEMORYMODULE module)
     return TRUE;
 }
 
+// TEB->ThreadLocalStoragePointer offset, not exposed by the public headers.
+// The 64bit TEB layout is identical on x64 and ARM64, the 32bit one on x86 and ARM32.
+#if defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__)
+#define TEB_TLS_POINTER_OFFSET 0x58
+#else
+#define TEB_TLS_POINTER_OFFSET 0x2c
+#endif
+
+static BOOL
+RegisterTLS(PMEMORYMODULE module)
+{
+    unsigned char *codeBase = module->codeBase;
+    PIMAGE_DATA_DIRECTORY directory = GET_HEADER_DICTIONARY(module, IMAGE_DIRECTORY_ENTRY_TLS);
+    PIMAGE_TLS_DIRECTORY tls, hostTls;
+    PIMAGE_NT_HEADERS headers;
+    SIZE_T rawSize, size;
+    HMODULE host;
+    DWORD index;
+    void **tlsArray;
+
+    if (directory->VirtualAddress == 0) {
+        return TRUE;
+    }
+    tls = (PIMAGE_TLS_DIRECTORY) (codeBase + directory->VirtualAddress);
+
+    host = GetModuleHandleA(NULL);
+    headers = (PIMAGE_NT_HEADERS) ((char *) host + ((PIMAGE_DOS_HEADER) host)->e_lfanew);
+    if (headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress == 0) {
+        SetLastError(ERROR_OUTOFMEMORY);
+        return FALSE;
+    }
+    hostTls = (PIMAGE_TLS_DIRECTORY) ((char *) host +
+        headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress);
+
+    rawSize = tls->EndAddressOfRawData > tls->StartAddressOfRawData
+        ? (SIZE_T) (tls->EndAddressOfRawData - tls->StartAddressOfRawData) : 0;
+    size = rawSize + (SIZE_T) tls->SizeOfZeroFill;
+
+    if (hostTls->AddressOfIndex == 0 ||
+        (SIZE_T) (hostTls->EndAddressOfRawData - hostTls->StartAddressOfRawData) < size) {
+        SetLastError(ERROR_OUTOFMEMORY);
+        return FALSE;
+    }
+
+    index = *(DWORD *) (uintptr_t) hostTls->AddressOfIndex;
+    tlsArray = *(void ***) ((char *) NtCurrentTeb() + TEB_TLS_POINTER_OFFSET);
+    if (tlsArray == NULL || tlsArray[index] == NULL) {
+        SetLastError(ERROR_OUTOFMEMORY);
+        return FALSE;
+    }
+
+    if (tls->AddressOfIndex) {
+        *(DWORD *) (uintptr_t) tls->AddressOfIndex = index;
+    }
+
+    // Reuses the host TLS block, zeroing also resets the host's thread-local data.
+    memset(tlsArray[index], 0, size);
+    if (rawSize > 0) {
+        memcpy(tlsArray[index], (LPVOID) (uintptr_t) tls->StartAddressOfRawData, rawSize);
+    }
+    return TRUE;
+}
+
 static BOOL
 ExecuteTLS(PMEMORYMODULE module)
 {
@@ -732,6 +795,10 @@ HMEMORYMODULE MemoryLoadLibraryEx(const void *data, size_t size,
     // mark memory pages depending on section headers and release
     // sections that are marked as "discardable"
     if (!FinalizeSections(result)) {
+        goto error;
+    }
+
+    if (!RegisterTLS(result)) {
         goto error;
     }
 
